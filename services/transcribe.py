@@ -1,52 +1,38 @@
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
-from fastapi import HTTPException, status
-import nemo.collections.asr as nemo_asr
-from schema.response import ResponseDto
-import time
 import os
+import tempfile
+from functools import lru_cache
+
+from schema.response import ResponseDto
+
+MODEL_NAME = os.getenv("ASR_MODEL", "stt_hi_conformer_ctc_medium")
 
 
-class TranscribeService():
-    def __init__(self):
-        self.asr_model= nemo_asr.models.ASRModel.from_pretrained(model_name="stt_hi_conformer_ctc_medium")
-    
-    async def save_temp_file(self, file):
-        temp_file_name = str(time.time())
-        with open(temp_file_name + ".wav", "wb") as temp_file:  
-            content = await file.read()  # Await the coroutine
-            temp_file.write(content) 
-        return temp_file_name + ".wav"
+@lru_cache(maxsize=1)
+def load_asr_model():
+    """Load the NeMo model once per process and reuse it for every request."""
+    import nemo.collections.asr as nemo_asr
 
-    async def delete_temp_file(self,file_path):
+    return nemo_asr.models.ASRModel.from_pretrained(model_name=MODEL_NAME)
+
+
+class TranscribeService:
+    def __init__(self, asr_model=None):
+        self.asr_model = asr_model if asr_model is not None else load_asr_model()
+
+    def _transcribe_file(self, audio_path: str) -> str:
+        result = self.asr_model.transcribe([audio_path])[0]
+        # Newer NeMo versions return Hypothesis objects, older ones plain strings
+        return getattr(result, "text", result)
+
+    async def audio_transcribe(self, audio_bytes: bytes) -> ResponseDto:
+        # A unique temp file per request, always removed afterwards
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp.write(audio_bytes)
+            path = tmp.name
         try:
-            os.remove(file_path)
-            return True
-        except: 
-            return False
-    
-    async def atranscribe(self, audio_path: str) -> str:
-        with ThreadPoolExecutor() as executor:
-            loop = asyncio.get_event_loop()
-            transcription = await loop.run_in_executor(
-                executor, 
-                lambda: self.asr_model.transcribe([audio_path])[0].text  
-            )
-            return transcription
-
-    async def audio_transcribe(self,file):
-        file_path=await self.save_temp_file(file)
-        transcript= self.asr_model.transcribe([file_path])[0].text
-        transcript=await self.atranscribe(file_path)
-        file_deleted=await self.delete_temp_file(file_path)
-        if file_deleted:
-            return ResponseDto(
-                text=transcript
-            )
-        else:
-            raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, 
-            detail="something went wrong"
-        )
-
-    
+            # NeMo is blocking, so run it off the event loop
+            text = await asyncio.to_thread(self._transcribe_file, path)
+        finally:
+            os.remove(path)
+        return ResponseDto(text=text)
