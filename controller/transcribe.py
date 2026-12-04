@@ -1,41 +1,51 @@
-from fastapi import APIRouter, UploadFile, HTTPException, status, Depends
-from pydantic import BaseModel
+import io
+
+import soundfile as sf
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
+
 from controller.dependencies import get_transcribe_service
 from schema.response import ResponseDto
 from services.transcribe import TranscribeService
-import io
-import librosa
-import numpy as np
 
 router = APIRouter()
 
-@router.post('', response_model=ResponseDto)
-async def transcribe(file: UploadFile, transcribe_service: TranscribeService = Depends(get_transcribe_service)):
-    if not file.filename or not file.filename.lower().endswith('.wav'):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, 
-            detail="Only .wav files are supported"
-        )
- 
-    contents = await file.read()
-    
+MIN_SECONDS = 5
+MAX_SECONDS = 10
+
+
+def audio_duration(contents: bytes) -> float:
+    """Duration in seconds, or 400 if the bytes aren't a readable audio file."""
     try:
-        audio_data, sample_rate = librosa.load(io.BytesIO(contents), sr=None)
-        duration_seconds = len(audio_data) / sample_rate
-        
-        if duration_seconds < 5 or duration_seconds > 10:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Audio duration must be between 5 and 10 seconds. Current duration: {duration_seconds:.2f} seconds"
-            )
-            
-        
-    except Exception as e:
+        info = sf.info(io.BytesIO(contents))
+    except Exception:
         raise HTTPException(
-            status_code=400,
-            detail=f"Invalid audio file: {str(e)}"
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid audio file: could not read it as WAV",
+        )
+    return info.frames / info.samplerate
+
+
+@router.post("", response_model=ResponseDto)
+async def transcribe(
+    file: UploadFile,
+    transcribe_service: TranscribeService = Depends(get_transcribe_service),
+):
+    if not file.filename or not file.filename.lower().endswith(".wav"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only .wav files are supported",
         )
 
-    await file.seek(0)
-    
-    return await transcribe_service.audio_transcribe(file)
+    contents = await file.read()
+    duration = audio_duration(contents)
+
+    if not MIN_SECONDS <= duration <= MAX_SECONDS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Audio duration must be between {MIN_SECONDS} and {MAX_SECONDS} seconds. "
+                f"Current duration: {duration:.2f} seconds"
+            ),
+        )
+
+    return await transcribe_service.audio_transcribe(contents)
