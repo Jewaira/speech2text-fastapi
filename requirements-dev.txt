@@ -1,0 +1,7 @@
+# Lightweight set for running the tests (no torch / NeMo needed)
+fastapi==0.115.12
+python-multipart==0.0.18
+soundfile==0.13.1
+numpy==1.26.4
+httpx
+pytest
